@@ -2,31 +2,57 @@
 #
 # End-to-end smoke test for bin/ct: new -> list -> switch -> finish against a
 # real scratch repo. Everything ct touches outside the repo is redirected:
-# tmux to a private server, cmux and claude to stubs, and $HOME to a throwaway
-# tree. Nothing here can reach a live session, workspace, or config file.
+# rex and claude to stubs, and $HOME to a throwaway tree. Nothing here can
+# reach a live Rex session or config file.
 
 load helpers/fixtures
 
 setup() {
   CT_TMP="$(mktemp -d)"
-  ct_isolate_tmux "$CT_TMP"
 
   # Keep every git call in this file away from the real global config: a
   # core.hooksPath there would run the user's hooks against fixture commits.
   export GIT_CONFIG_GLOBAL=/dev/null
 
-  # Stubs ahead of everything on PATH. cmux logs what it was asked to do and
-  # succeeds, so ct_ensure_workspace takes its real path without creating a
-  # workspace; claude keeps `ct_ensure_tmux`'s send-keys from starting a real
-  # agent inside the isolated server.
+  # Stubs ahead of everything on PATH.
+  #
+  # rex is a stub, not a scratch Rex server. If REX_SERVER names a server that
+  # does not answer, rex falls back to the live local server without an error,
+  # so an isolation mistake would create and kill the user's real sessions.
+  # The stub keeps its sessions in a file, one `<id>\t<label>` row each, and
+  # logs every call. CT_STUB_REX_REFUSE=1 makes `rex do` refuse, as the app
+  # does with Remote Control off.
   CT_STUBS="$CT_TMP/stubs"
+  CT_REX_STATE="$CT_TMP/rex-sessions"
+  CT_REX_LOG="$CT_TMP/rex.log"
+  : > "$CT_REX_STATE"
   mkdir -p "$CT_STUBS"
-  cat > "$CT_STUBS/cmux" <<EOF
+  cat > "$CT_STUBS/rex" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$CT_TMP/cmux.log"
-if [[ "\$1" == "current-window" ]]; then
-  echo win-stub
-fi
+state="$CT_REX_STATE"
+printf '%s\n' "\$*" >> "$CT_REX_LOG"
+case "\$1" in
+  ls)
+    jq -R -s '{sessions: (split("\n") | map(select(length > 0) | split("\t")
+      | {session_id: .[0], label: .[1]}))}' < "\$state"
+    ;;
+  api)
+    label="\$(jq -r .label)"
+    id="session:\$((\$(wc -l < "\$state") + 1))-\$RANDOM"
+    printf '%s\t%s\n' "\$id" "\$label" >> "\$state"
+    printf '{"session_id":"%s","initial_windows":[{"window_id":"window:1","block_ids":["%s-agent","%s-shell"],"revision":1}]}\n' "\$id" "\$id" "\$id"
+    ;;
+  kill)
+    grep -Fv -- "\$2"\$'\t' "\$state" > "\$state.tmp" || true
+    mv "\$state.tmp" "\$state"
+    ;;
+  do)
+    if [[ "\${CT_STUB_REX_REFUSE:-0}" == 1 ]]; then
+      echo "Error: Rex.app is not accepting actions." >&2
+      exit 1
+    fi
+    ;;
+esac
 exit 0
 EOF
   cat > "$CT_STUBS/claude" <<EOF
@@ -34,22 +60,9 @@ EOF
 printf '%s\n' "\$*" >> "$CT_TMP/claude.log"
 exit 0
 EOF
-  chmod +x "$CT_STUBS/cmux" "$CT_STUBS/claude"
+  chmod +x "$CT_STUBS/rex" "$CT_STUBS/claude"
   PATH="$CT_STUBS:$CT_REPO/bin:$PATH"
   export PATH
-
-  # A throwaway tmux-start config, so tms never reads the real one. One
-  # non-matching mapping rather than an empty array: `${!DIR_MAPPINGS[@]}` on an
-  # empty associative array is an unbound-variable error under `set -u` in older
-  # bash 4.
-  CT_TMSCONF="$CT_TMP/tmsconf"
-  mkdir -p "$CT_TMSCONF/profiles"
-  cp "$CT_REPO/tmux-start/profiles/dev.sh" "$CT_TMSCONF/profiles/dev.sh"
-  cat > "$CT_TMSCONF/config.sh" <<'EOF'
-declare -A DIR_MAPPINGS=( ["/nonexistent-ct-e2e"]="dev" )
-DEFAULT_PROFILE="dev"
-EOF
-  export TMS_CONFIG_DIR="$CT_TMSCONF"
 
   # -b trunk is required on the bare repo: a bare repo's HEAD never migrates to
   # the first pushed branch, so without it the clone sets no
@@ -86,70 +99,83 @@ EOF
 }
 
 teardown() {
-  # Safe only because setup() pointed TMUX_TMPDIR at $CT_TMP: this kills the
-  # per-test server, never the user's. Matching against $CT_TMP rather than
-  # just testing for non-empty means an inherited TMUX_TMPDIR cannot stand in
-  # for the isolation a setup() that died before ct_isolate_tmux never set up.
-  if [[ -n "${CT_TMP:-}" && "${TMUX_TMPDIR:-}" == "$CT_TMP/tmux" ]]; then
-    tmux kill-server 2>/dev/null || true
-  fi
   rm -rf "$CT_TMP"
+}
+
+# Labels of the stub's live sessions, one per line.
+ct_rex_labels() {
+  cut -f2 "$CT_REX_STATE"
 }
 
 @test "new, list, switch, and finish drive one task through its whole life" {
   run ct new --repo "$CT_R" --name "First Task"
   [ "$status" -eq 0 ]
   [ -d "$CT_WTROOT/first-task" ]
+  [[ "$output" == *"Created Rex session myrepo/first-task"* ]]
 
   run git -C "$CT_WTROOT/first-task" rev-parse --abbrev-ref HEAD
   [ "$output" = "first-task" ]
 
-  run tmux has-session -t "=first-task"
-  [ "$status" -eq 0 ]
+  [ "$(ct_rex_labels)" = "myrepo/first-task" ]
+
+  # The agent is typed into the left pane's shell, then entered.
+  grep -Fq -- "-agent claude" "$CT_REX_LOG"
+  grep -Fq -- "-agent enter" "$CT_REX_LOG"
 
   run ct list
   [ "$status" -eq 0 ]
   [[ "$output" == *"first-task"* ]]
-  [[ "$output" == *"worktree/tmux"* ]]
+  [[ "$output" == *"worktree/rex"* ]]
 
   run ct switch first-task
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Reusing tmux session first-task"* ]]
+  [[ "$output" == *"Reusing Rex session myrepo/first-task"* ]]
+  [ "$(ct_rex_labels | wc -l | tr -d ' ')" = "1" ]
 
   run ct finish first-task
   [ "$status" -eq 0 ]
   [ ! -d "$CT_WTROOT/first-task" ]
-
-  run tmux has-session -t "=first-task"
-  [ "$status" -ne 0 ]
+  [ -z "$(ct_rex_labels)" ]
 
   # The one promise a user cannot recover from if broken.
   run git -C "$CT_R" show-ref --verify --quiet refs/heads/first-task
   [ "$status" -eq 0 ]
 }
 
-@test "finish kills only the exact session, not one whose name starts with the slug" {
-  ct new --repo "$CT_R" --name "auth" > /dev/null
-  ct new --repo "$CT_R" --name "auth refactor" > /dev/null
+@test "a session for the same slug in another repo is not reused" {
+  printf 'session:other\tother/fix-login\n' > "$CT_REX_STATE"
 
-  # The user closed auth's own session by hand; auth-refactor is still running
-  # an agent. tmux resolves a bare -t target by prefix once exact and fnmatch
-  # miss, so an unguarded `has-session -t auth` finds auth-refactor instead.
-  tmux kill-session -t "=auth"
-
-  run ct finish auth
+  run ct new --repo "$CT_R" --name "fix login"
   [ "$status" -eq 0 ]
+  [[ "$output" == *"Created Rex session myrepo/fix-login"* ]]
 
-  run tmux has-session -t "=auth-refactor"
+  run ct finish fix-login
   [ "$status" -eq 0 ]
+  [ "$(ct_rex_labels)" = "other/fix-login" ]
 }
 
-@test "new does not mistake a prefix-named live session for the task's own" {
-  ct new --repo "$CT_R" --name "auth refactor" > /dev/null
+@test "finish removes nothing when two sessions share the task's label" {
+  ct new --repo "$CT_R" --name "dup" > /dev/null
+  printf 'session:extra\tmyrepo/dup\n' >> "$CT_REX_STATE"
 
-  run ct new --repo "$CT_R" --name "auth"
+  run ct finish dup
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"2 Rex sessions are labelled 'myrepo/dup'"* ]]
+  [ -d "$CT_WTROOT/dup" ]
+  [ "$(ct_rex_labels | wc -l | tr -d ' ')" = "2" ]
+}
+
+@test "new still succeeds when the Rex app refuses to show the session" {
+  CT_STUB_REX_REFUSE=1 run ct new --repo "$CT_R" --name "no remote"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Created tmux session auth"* ]]
+  [[ "$output" == *"could not show Rex session myrepo/no-remote"* ]]
+  [ "$(ct_rex_labels)" = "myrepo/no-remote" ]
+}
+
+@test "new --no-focus does not ask the app to show the session" {
+  run ct new --repo "$CT_R" --name "quiet" --no-focus
+  [ "$status" -eq 0 ]
+  ! grep -q '^do ' "$CT_REX_LOG"
 }
 
 @test "a new task branch has no upstream, so the first push cannot land on trunk" {

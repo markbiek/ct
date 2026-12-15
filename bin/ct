@@ -21,102 +21,85 @@ ct_die() {
   exit 1
 }
 
-# Create or reuse the tmux session for a task, and start the agent in pane 0.
+# Print the ID of the Rex session labelled $1, or nothing when there is none.
 #
-# Every -t target here is prefixed with `=`, which forces an exact session-name
-# match. A bare target is resolved by tmux as exact, then fnmatch, then PREFIX,
-# so with a live `auth-refactor` and no `auth`, `has-session -t auth` succeeds
-# against the wrong session -- and the send-keys below would type the agent
-# command into another task's pane. `=` applies to the `session:window.pane`
-# form too.
-ct_ensure_tmux() {
-  local slug="$1" path="$2" existing
+# Rex resolves a label exactly, so the tmux prefix-match trap does not apply.
+# But Rex lets any number of sessions share a label, so this refuses to pick
+# one. Picking wrong would type the agent command into another task's pane,
+# or let `ct finish` kill a session that is still in use. Callers use the
+# returned ID, never the label, as the target of later commands.
+ct_find_session() {
+  local label="$1" listing ids count
 
-  if tmux has-session -t "=$slug" 2>/dev/null; then
-    # The trailing colon is required. `display-message -t` takes a target-PANE,
-    # and a bare `=slug` with no window part resolves to nothing at all --
-    # printing an empty line and exiting 0 rather than failing. `=slug:` means
-    # "the current pane of exactly this session". The emptiness guard below is
-    # there because that failure mode is silent.
-    existing="$(tmux display-message -p -t "=$slug:" '#{session_path}')"
-    [[ -n "$existing" ]] || ct_die "tmux session '$slug' exists but reported no path"
-    # Compared with -ef (device+inode) rather than a string match, for the same
-    # reason ct_add_worktree does it: git canonicalizes worktree paths when it
-    # registers them (/var -> /private/var on macOS) while tmux stores whatever
-    # it was handed, so `ct switch` -- which re-derives the path from
-    # `git worktree list` -- would otherwise report a mismatch between two
-    # spellings of one directory.
-    if ! [[ "$existing" -ef "$path" ]]; then
-      ct_die "tmux session '$slug' already exists at $existing, not $path"
-    fi
-    echo "Reusing tmux session $slug"
-    return 0
+  if ! listing="$(rex ls --json)"; then
+    echo "Error: could not list Rex sessions." >&2
+    return 1
   fi
+  ids="$(printf '%s\n' "$listing" | ct_parse_rex | awk -F'\t' -v l="$label" '$2 == l { print $1 }')"
+  [[ -n "$ids" ]] || return 0
 
-  tms --no-attach --no-project "$path"
-  tmux send-keys -t "=$slug:main.0" "$(ct_claude_cmd "$path")" C-m
-  echo "Created tmux session $slug"
+  count="$(printf '%s\n' "$ids" | wc -l | tr -d ' ')"
+  if [[ "$count" -gt 1 ]]; then
+    echo "Error: $count Rex sessions are labelled '$label'. Close the extra ones and retry:" >&2
+    sed 's/^/  rex kill /' <<< "$ids" >&2
+    return 1
+  fi
+  printf '%s\n' "$ids"
 }
 
-# Focus the task's cmux workspace, creating it if absent.
-ct_ensure_workspace() {
-  local slug="$1" path="$2" description="$3" focus="$4" ref window
+# Create or reuse the task's Rex session, and leave its ID in CT_SESSION_ID.
+# A global rather than stdout, because this also prints progress messages.
+ct_ensure_session() {
+  local label="$1" path="$2" created agent
 
-  ref="$(cmux tree --all --json 2>/dev/null \
-    | ct_parse_cmux \
-    | awk -F'\t' -v s="$slug" '$2 == s { print $1; exit }')" || true
-
-  # Guarded for the same reason as `workspace create` below: by this point the
-  # worktree and tmux session already exist, so a cmux hiccup should degrade
-  # rather than abort. This is the common path once tasks exist, so leaving it
-  # unguarded would make cmux the single point of failure for `ct new`.
-  if [[ -n "$ref" ]]; then
-    if ! cmux workspace select "$ref"; then
-      echo "Warning: could not select cmux workspace $ref." >&2
-      # The `=` forces an exact tmux match (see ct_ensure_tmux). It is single
-      # quoted because this line is meant to be pasted into a shell, and a bare
-      # leading `=` is an equals-expansion in zsh -- `tmux attach -t =foo`
-      # fails with "foo not found" before tmux ever runs.
-      echo "Attach by hand with: tmux attach -t '=$slug'" >&2
-      return 0
-    fi
-    echo "Selected existing cmux workspace $ref"
+  CT_SESSION_ID="$(ct_find_session "$label")" \
+    || ct_die "no Rex session for $label; the worktree is ready at $path"
+  if [[ -n "$CT_SESSION_ID" ]]; then
+    echo "Reusing Rex session $label"
     return 0
   fi
 
-  # The git and tmux work is already done by this point, so a cmux failure
-  # is reported rather than fatal.
-  if ! window="$(cmux current-window 2>/dev/null)" || [[ -z "$window" ]]; then
-    echo "Warning: cmux is not reachable; worktree and tmux session are ready." >&2
-    echo "Attach by hand with: tmux attach -t '=$slug'" >&2
+  created="$(ct_session_create_json "$label" "$path" | rex api call session.create -)" \
+    || ct_die "could not create Rex session $label; the worktree is ready at $path"
+  CT_SESSION_ID="$(jq -er '.session_id' <<< "$created")" \
+    || ct_die "Rex returned no session ID for $label"
+  agent="$(jq -er '.initial_windows[0].block_ids[0]' <<< "$created")" \
+    || ct_die "Rex returned no agent pane for $label"
+
+  # Typed into the pane's shell, not started as the pane's own program. When
+  # the agent exits, the shell stays, so the agent can be started again in
+  # the same pane. A pane whose program has exited accepts no input.
+  if ! { rex send -s "$CT_SESSION_ID" -b "$agent" "$(ct_claude_cmd "$path")" \
+      && rex send-key -s "$CT_SESSION_ID" -b "$agent" enter; } > /dev/null; then
+    echo "Warning: could not start the agent in $label; start it by hand." >&2
+  fi
+  echo "Created Rex session $label"
+}
+
+# Show the session in the Rex app. The app accepts this only with Remote
+# Control on, which is off by default, so a refusal is a warning: the session
+# exists either way, and the app's session list reaches it.
+ct_focus_session() {
+  local label="$1" session_id="$2" err
+
+  if ! err="$(rex do session.select session_id="$session_id" 2>&1 > /dev/null)"; then
+    echo "Warning: could not show Rex session $label: $err" >&2
+    echo "Open it from the Rex session list." >&2
     return 0
   fi
-
-  if ! cmux workspace create \
-    --window "$window" \
-    --cwd "$path" \
-    --name "$slug" \
-    --description "$description" \
-    --command "tmux attach -t '=$slug'" \
-    --focus "$focus"; then
-    echo "Warning: cmux workspace create failed; attach by hand: tmux attach -t '=$slug'" >&2
-    return 0
-  fi
-
-  echo "Created cmux workspace $slug"
+  echo "Showing Rex session $label"
 }
 
 # Gather every task across every discovered repo.
 ct_tasks() {
-  local repo wt_tmp tmux_tmp cmux_tmp
+  local repo wt_tmp rex_tmp
   wt_tmp="$(mktemp)"
-  tmux_tmp="$(mktemp)"
-  cmux_tmp="$(mktemp)"
-  trap 'rm -f "$wt_tmp" "$tmux_tmp" "$cmux_tmp"' RETURN
+  rex_tmp="$(mktemp)"
+  trap 'rm -f "$wt_tmp" "$rex_tmp"' RETURN
 
   while IFS= read -r repo; do
     git -C "$repo" worktree prune 2>/dev/null || true
-    # `|| true` for the same reason as the tmux and cmux lines below: git exits
+    # `|| true` for the same reason as the rex line below: git exits
     # 128 on anything that is not a real repository, and ct_discover_repos will
     # happily find a bare directory named `.git`. Without the guard, pipefail
     # propagates that and one bad directory silently empties the whole listing.
@@ -124,10 +107,9 @@ ct_tasks() {
       | ct_parse_worktrees >> "$wt_tmp" || true
   done < <(ct_discover_repos "${CT_ROOTS[@]}")
 
-  tmux ls -F '#{session_name}:#{session_path}' 2>/dev/null | ct_parse_tmux > "$tmux_tmp" || true
-  cmux tree --all --json 2>/dev/null | ct_parse_cmux > "$cmux_tmp" || true
+  rex ls --json 2>/dev/null | ct_parse_rex > "$rex_tmp" || true
 
-  ct_join_task_state "$wt_tmp" "$tmux_tmp" "$cmux_tmp" | sort
+  ct_join_task_state "$wt_tmp" "$rex_tmp" | sort
 }
 
 ct_cmd_list() {
@@ -169,7 +151,7 @@ ct_pick_name() {
 }
 
 ct_cmd_new() {
-  local repo="" name="" focus="true" description=""
+  local repo="" name="" focus="true"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -199,22 +181,24 @@ ct_cmd_new() {
   # once `git -C` resolved it. Normalize before any path derivation.
   repo="$(cd "$repo" && pwd)"
 
-  local slug path
+  local slug path label
   slug="$(ct_slugify "$name")"
   [[ -n "$slug" ]] || ct_die "'$name' slugified to an empty string"
   path="$(ct_worktree_path "$repo" "$slug")"
-  description="$name"
+  label="$(ct_session_label "$repo" "$slug")"
 
   ct_add_worktree "$repo" "$slug"
   ct_recent_add "$repo"
-  ct_ensure_tmux "$slug" "$path"
-  ct_ensure_workspace "$slug" "$path" "$description" "$focus"
+  ct_ensure_session "$label" "$path"
+  if [[ "$focus" == "true" ]]; then
+    ct_focus_session "$label" "$CT_SESSION_ID"
+  fi
 
   echo "Task $slug ready at $path"
 }
 
 ct_cmd_switch() {
-  local slug="${1:-}" row repo path
+  local slug="${1:-}" row repo path label
 
   if [[ -z "$slug" ]]; then
     # `|| true` because fzf exits non-zero when cancelled and a failing command
@@ -237,13 +221,15 @@ ct_cmd_switch() {
   path="$(ct_worktree_path "$repo" "$slug")"
   [[ -d "$path" ]] || ct_die "worktree missing at $path"
 
+  label="$(ct_session_label "$repo" "$slug")"
+
   ct_recent_add "$repo"
-  ct_ensure_tmux "$slug" "$path"
-  ct_ensure_workspace "$slug" "$path" "$slug" "true"
+  ct_ensure_session "$label" "$path"
+  ct_focus_session "$label" "$CT_SESSION_ID"
 }
 
 ct_cmd_finish() {
-  local slug="" force=0 row repo path ws_ref
+  local slug="" force=0 row repo path label session_id
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -278,21 +264,23 @@ ct_cmd_finish() {
     echo "Removing anyway (--force)"
   fi
 
-  ws_ref="$(cmux tree --all --json 2>/dev/null \
-    | ct_parse_cmux \
-    | awk -F'\t' -v s="$slug" '$2 == s { print $1; exit }')" || true
+  # Looked up before anything is removed. If Rex cannot answer, or two
+  # sessions share the label, nothing has changed yet and the user can retry.
+  label="$(ct_session_label "$repo" "$slug")"
+  session_id="$(ct_find_session "$label")" \
+    || ct_die "could not find the Rex session for $label; nothing was removed"
 
-  # Remove the worktree FIRST, before touching tmux or cmux. It is the step
-  # most likely to fail legitimately — a dirty tree, or something writing to
-  # the worktree between the check above and here — and failing it after the
-  # teardown would leave the user with no session, no workspace, and the
-  # worktree still on disk. Doing it first means a failure costs nothing that
-  # was not already there, and they can retry.
+  # Remove the worktree FIRST, before touching Rex. It is the step most likely
+  # to fail legitimately -- a dirty tree, or something writing to the worktree
+  # between the check above and here -- and failing it after the teardown
+  # would leave the user with no session and the worktree still on disk.
+  # Doing it first means a failure costs nothing that was not already there,
+  # and they can retry.
   #
   # --force is forwarded because `git worktree remove` refuses a dirty worktree
   # on its own, independently of ct_worktree_clean above. Without forwarding it,
   # `ct finish --force` prints "Removing anyway" and then fails to remove
-  # anything — the exact half-state --force exists to avoid. This only ever
+  # anything -- the exact half-state --force exists to avoid. This only ever
   # deletes the working directory and its registration, never a branch.
   if [[ "$force" -eq 1 ]]; then
     git -C "$repo" worktree remove --force "$path"
@@ -301,24 +289,17 @@ ct_cmd_finish() {
   fi
   git -C "$repo" worktree prune
 
-  # Guarded so a cmux failure cannot abort what remains of the teardown.
-  if [[ -n "$ws_ref" ]]; then
-    if cmux workspace close "$ws_ref"; then
-      echo "Closed cmux workspace $ws_ref"
+  echo "Removed worktree $path (branch $slug kept)"
+
+  # Last, because `ct finish` may be running inside this very session, and
+  # killing it ends ct too. The ID, not the label, so only this session goes.
+  if [[ -n "$session_id" ]]; then
+    if rex kill "$session_id" > /dev/null; then
+      echo "Closed Rex session $label"
     else
-      echo "Warning: could not close cmux workspace $ws_ref; continuing." >&2
+      echo "Warning: could not close Rex session $label ($session_id)." >&2
     fi
   fi
-
-  # `=` is not optional here. Without it, tmux falls back to a prefix match, so
-  # finishing `auth` after its own session is gone finds and destroys a live
-  # `auth-refactor` -- while printing "Killed tmux session auth".
-  if tmux has-session -t "=$slug" 2>/dev/null; then
-    tmux kill-session -t "=$slug"
-    echo "Killed tmux session $slug"
-  fi
-
-  echo "Removed worktree $path (branch $slug kept)"
 }
 
 ct_usage() {
