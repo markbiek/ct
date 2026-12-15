@@ -1,16 +1,17 @@
 # ct
 
-Pairs a git worktree, a tmux session, and a terminal workspace under one slug,
-so you can run several coding-agent sessions side by side without losing track
-of which is which.
+Pairs a git worktree and a [Rex](https://www.superlogical.com/rex) session
+under one slug, so you can run several coding-agent sessions side by side
+without losing track of which is which.
 
-Built for [cmux](https://cmux.com), tmux, and Claude Code.
+Built for Rex and Claude Code.
 
 ## Requirements
 
 - bash 4+ (macOS ships 3.2: `brew install bash`)
-- git, tmux, jq, fzf
-- cmux, for the workspace half
+- git, jq, fzf
+- Rex, with its `rex` command on PATH
+- tmux, only for `tms`
 - bats, to run the tests
 
 ## Install
@@ -58,8 +59,16 @@ A task name slugifies to `[a-z0-9-]`. That slug names everything:
 | --- | --- |
 | Worktree | `<repo-parent>/<repo>-wt/<slug>` |
 | Branch | `<slug>` |
-| tmux session | `<slug>` |
-| cmux workspace | `<slug>` |
+| Rex session | `<repo>/<slug>` |
+
+The Rex session label includes the repo name. Rex lets several sessions
+share a label, and a Rex session has no working directory, so the repo name is
+what keeps `myrepo/fix-login` apart from `other/fix-login`. If two sessions do
+share a task's label, `ct` refuses to pick one and lists their IDs.
+
+A new session has one window: the agent on the left and a shell on the right,
+both in the worktree. `ct` types the agent command into the left pane's shell,
+so you can start the agent again there after it exits.
 
 New branches are cut from `origin/HEAD`. An existing branch of the same name is
 reused, fetched from origin first if it is remote-only. `ct finish` never
@@ -68,7 +77,7 @@ deletes a branch.
 ## State
 
 There is no database. Tasks are derived on every invocation from
-`git worktree list`, `tmux ls`, and `cmux tree --all --json`. The only
+`git worktree list` and `rex ls --json`. The only
 persisted file is `~/.local/state/ct/recent`, which orders the repo picker;
 deleting it degrades nothing.
 
@@ -97,6 +106,13 @@ directory prefix to a profile and an optional project script:
 Project scripts live in `~/.config/tmux-start/projects/`; see `example.sh` for
 the contract. They run for main checkouts only, never for task worktrees.
 
+## Showing the session
+
+`ct new` and `ct switch` ask the Rex app to show the task's session. The app
+accepts this only with Remote Control on (Settings, General). With it off, `ct`
+prints a warning and the session is still there in the app's session list.
+`ct new --no-focus` does not ask.
+
 ## Linear (optional)
 
 `ct-linear` resolves an API key from `$LINEAR_API_KEY`, then `$CT_LINEAR_KEY_CMD`
@@ -111,9 +127,16 @@ With no key configured, the name prompt is plain free text.
 
     bats tests/
 
-Unit tests cover the pure functions in `bin/ct-lib.sh`. The tmux tests run
-against an isolated tmux server via `TMUX_TMPDIR` and never touch your live
-sessions. The cmux integration is smoke-tested by hand.
+Unit tests cover the pure functions in `bin/ct-lib.sh`. The end-to-end tests
+use a stub `rex` that keeps its sessions in a file, so they never touch your
+live Rex sessions. The `tms` tests run against an isolated tmux server via
+`TMUX_TMPDIR`.
+
+## Rolling back
+
+The `pre-rex` tag is the last version that used tmux and cmux. Its
+[release notes](../../releases/tag/pre-rex) list the
+steps to return to it.
 
 ## License
 

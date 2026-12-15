@@ -1,8 +1,8 @@
 # AGENTS.md
 
-`ct` pairs a git worktree, a tmux session, and a terminal workspace under one slug, so
-several coding-agent sessions can run side by side. There is no database: task state is
-derived on every invocation from `git worktree list`, `tmux ls`, and `cmux tree`.
+`ct` pairs a git worktree and a Rex session under one slug, so several coding-agent
+sessions can run side by side. There is no database: task state is derived on every
+invocation from `git worktree list` and `rex ls --json`.
 
 ## The one rule that is not negotiable
 
@@ -23,7 +23,7 @@ maintainer knows it.
 | Path | Role |
 | --- | --- |
 | `bin/ct` | The CLI. Subcommands `new`, `switch`, `finish`, `list`. |
-| `bin/ct-lib.sh` | Pure functions. Sourced, never executed. No tmux, cmux, fzf, or network. |
+| `bin/ct-lib.sh` | Pure functions. Sourced, never executed. No rex, fzf, or network. |
 | `bin/ct-alfred` | Alfred adapter. Emits Script Filter JSON, shells out to `ct`. |
 | `bin/ct-linear` | Prints assigned issues as `<identifier>\t<title>`. Optional. |
 | `bin/tms` | tmux session starter, absorbed from a retired repo. |
@@ -39,18 +39,19 @@ User config lives outside the repo: `~/.config/ct/config.sh` (the `CT_ROOTS` arr
 
 - **bash 4+.** macOS ships 3.2 as `/bin/bash`. `bin/ct` refuses to run under it, and
   `ct-lib.sh` uses `mapfile` and `local -A`, so it cannot even be sourced there.
-- Requires `git`, `tmux`, `jq`, `fzf`; `cmux` for the workspace half; `bats` for tests.
+- Requires `git`, `jq`, `fzf`, and Rex's `rex`; `tmux` only for `tms`; `bats` for tests.
 
 ## Landmines that have already drawn blood
 
 Each of these shipped once and was found by a whole-branch review after every per-task
 review passed. Do not reintroduce them.
 
-**1. Bare `tmux -t` targets match by prefix.** tmux resolves a target as exact, then
-fnmatch, then **prefix**. `tmux kill-session -t auth` will destroy a live
-`auth-refactor` session. Every target in this repo is anchored with `=`, as in
-`tmux has-session -t "=$slug"`. Keep it that way. Note a leading `=` needs single
-quotes in a shell you paste into — zsh treats bare `=foo` as an equals-expansion.
+**1. A label does not identify one session.** In `tms` and the tmux profiles, a bare
+`tmux -t` target matches by prefix, so every target there is anchored with `=`, as in
+`tmux has-session -t "=$slug"`. Keep it that way. In `ct`, Rex resolves labels exactly,
+but any number of Rex sessions can share a label. `ct_find_session` refuses when more
+than one matches, and every later `rex` call targets the session ID it returned. Never
+pass a label to `rex -s` or `rex kill`.
 
 **2. A failing command substitution in an assignment aborts under `set -e`.** This has
 been fixed eight separate times here. bash exempts every command in an `&&`/`||` list
@@ -68,8 +69,12 @@ binary.
 
 ## Tests
 
-`bats tests`. Three isolation rules exist because breaking them damages the developer's
+`bats tests`. Four isolation rules exist because breaking them damages the developer's
 real environment, not just the run:
+
+- `tests/e2e.bats` uses a stub `rex`. Do not replace it with a scratch Rex server: when
+  `REX_SERVER` names a server that does not answer, `rex` falls back to the live local
+  server without an error, and the tests would create and kill real sessions.
 
 - Any test that calls `tmux kill-server` must keep the guard
   `[[ -n "${CT_TMP:-}" && "${TMUX_TMPDIR:-}" == "$CT_TMP/tmux" ]]`. Unguarded, a

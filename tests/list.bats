@@ -12,7 +12,7 @@ teardown() {
 }
 
 # Real files, not process substitution. ct_tasks passes mktemp files, and
-# ct_join_task_state re-reads the tmux and cmux files once per worktree row.
+# ct_join_task_state re-reads the rex file once per worktree row.
 # A <(...) FIFO is single-use, so with process substitution every row after
 # the first would see empty input and the tests would pass for the wrong
 # reason — and would not catch a regression affecting multi-row input.
@@ -27,35 +27,38 @@ ct_fixture() {
   printf '%s' "$CT_TMP/$1"
 }
 
-@test "join_task_state marks a worktree with no session or workspace" {
+@test "join_task_state marks a worktree with no session" {
   run ct_join_task_state \
     "$(ct_fixture wt "$(printf '/r/myrepo-wt/task-a\tbranch-a\n')")" \
-    "$(ct_fixture tmux '')" \
-    "$(ct_fixture cmux '')"
+    "$(ct_fixture rex '')"
   [ "$output" = "$(printf 'task-a\t/r/myrepo\tbranch-a\tworktree')" ]
 }
 
-@test "join_task_state marks tmux and cmux when both are live" {
+@test "join_task_state marks rex when the repo/slug session is live" {
   run ct_join_task_state \
     "$(ct_fixture wt "$(printf '/r/myrepo-wt/task-a\tbranch-a\n')")" \
-    "$(ct_fixture tmux "$(printf 'task-a\t/r/myrepo-wt/task-a\n')")" \
-    "$(ct_fixture cmux "$(printf 'workspace:3\ttask-a\n')")"
-  [ "$output" = "$(printf 'task-a\t/r/myrepo\tbranch-a\tworktree/tmux/cmux')" ]
+    "$(ct_fixture rex "$(printf 'session:1\tmyrepo/task-a\n')")"
+  [ "$output" = "$(printf 'task-a\t/r/myrepo\tbranch-a\tworktree/rex')" ]
+}
+
+@test "join_task_state ignores a session for the same slug in another repo" {
+  run ct_join_task_state \
+    "$(ct_fixture wt "$(printf '/r/myrepo-wt/task-a\tbranch-a\n')")" \
+    "$(ct_fixture rex "$(printf 'session:1\tother/task-a\n')")"
+  [ "$output" = "$(printf 'task-a\t/r/myrepo\tbranch-a\tworktree')" ]
 }
 
 @test "join_task_state ignores worktrees outside a -wt directory" {
   run ct_join_task_state \
     "$(ct_fixture wt "$(printf '/r/myrepo\tmain\n')")" \
-    "$(ct_fixture tmux '')" \
-    "$(ct_fixture cmux '')"
+    "$(ct_fixture rex '')"
   [ "$output" = "" ]
 }
 
-@test "join_task_state re-reads the state files for every worktree row" {
+@test "join_task_state re-reads the state file for every worktree row" {
   run ct_join_task_state \
     "$(ct_fixture wt "$(printf '/r/a-wt/task-a\tbr-a\n/r/b-wt/task-b\tbr-b\n')")" \
-    "$(ct_fixture tmux "$(printf 'task-a\t/r/a-wt/task-a\ntask-b\t/r/b-wt/task-b\n')")" \
-    "$(ct_fixture cmux '')"
+    "$(ct_fixture rex "$(printf 'session:1\ta/task-a\nsession:2\tb/task-b\n')")"
   [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" = "2" ]
-  [ "$(printf '%s\n' "$output" | tail -1)" = "$(printf 'task-b\t/r/b\tbr-b\tworktree/tmux')" ]
+  [ "$(printf '%s\n' "$output" | tail -1)" = "$(printf 'task-b\t/r/b\tbr-b\tworktree/rex')" ]
 }

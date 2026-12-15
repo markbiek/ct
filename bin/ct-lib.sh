@@ -1,6 +1,6 @@
 # ct-lib.sh - pure functions for ct. Sourced, never executed.
-# Everything here must be free of tmux, cmux, fzf, and network calls so the
-# bats suite can exercise it directly.
+# Everything here must be free of rex, fzf, and network calls so the bats suite
+# can exercise it directly.
 
 ct_slugify() {
   printf '%s' "$1" \
@@ -139,21 +139,37 @@ ct_parse_worktrees() {
   return 0
 }
 
-ct_parse_tmux() {
-  local line
-  # Splits on the FIRST colon. tmux permits colons in session names, so a
-  # hand-created `foo:bar` would mis-pair; ct only ever creates sessions from
-  # `[a-z0-9-]` slugs, and a mis-paired name simply fails to match any slug.
-  # `|| [[ -n "$line" ]]` processes a final line with no trailing newline,
-  # which would otherwise be dropped silently.
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    printf '%s\t%s\n' "${line%%:*}" "${line#*:}"
-  done
-  return 0
+# Rex session label for a task. The repo name is part of it for two reasons.
+# Rex allows any number of sessions to share a label, so the label is not a
+# namespace that keeps two tasks apart by itself. And a Rex session has no
+# working directory to compare against the worktree, so the label is the only
+# thing that can tell `myrepo`'s `fix-login` from `other`'s.
+ct_session_label() {
+  printf '%s/%s\n' "$(ct_repo_name "$1")" "$2"
 }
 
-ct_parse_cmux() {
-  jq -r '.windows[]? | .workspaces[]? | [.ref, .title] | @tsv'
+# `rex ls --json` -> one `<session_id>\t<label>` row per session.
+ct_parse_rex() {
+  jq -r '.sessions[]? | [.session_id, .label] | @tsv'
+}
+
+# The JSON for `rex api call session.create`: one window, the agent on the
+# left and a shell on the right, both started in the worktree.
+ct_session_create_json() {
+  local label="$1" path="$2"
+  # Keys are quoted and the variable is $name because `label` is a jq keyword.
+  jq -n --arg name "$label" --arg cwd "$path" '{
+    "label": $name,
+    "initial_windows": [{
+      "window_label": $name,
+      "layout": { "split": {
+        "direction": "horizontal",
+        "ratio": 0.5,
+        "before": { "block": { "flavor": "com.superlogical.terminal.shell", "label": "agent", "options": { "cwd": $cwd } } },
+        "after":  { "block": { "flavor": "com.superlogical.terminal.shell", "label": "shell", "options": { "cwd": $cwd } } }
+      } }
+    }]
+  }'
 }
 
 ct_trunk_ref() {
@@ -276,11 +292,11 @@ ct_claude_cmd() {
   fi
 }
 
-# Join worktree, tmux, and cmux state into one task row per worktree.
+# Join worktree and Rex state into one task row per worktree.
 # Each argument is a file (or process substitution) holding that tool's
 # already-parsed output.
 ct_join_task_state() {
-  local wt_file="$1" tmux_file="$2" cmux_file="$3"
+  local wt_file="$1" rex_file="$2"
   local path branch root slug repo live
 
   while IFS=$'\t' read -r path branch; do
@@ -296,20 +312,10 @@ ct_join_task_state() {
     repo="${root%-wt}"
     live="worktree"
 
-    # Matching is on slug alone, so two tasks with the same slug in different
-    # repos would each show the other's live markers. That state is already
-    # unreachable through ct: tmux session names are a global namespace and
-    # ct_ensure_tmux refuses a same-named session whose path differs, so the
-    # second `ct new` fails before such a pair can exist. Disambiguating by
-    # path was considered and rejected — git reports canonicalized paths
-    # (/var -> /private/var) while tmux reports the literal one, so a string
-    # compare would introduce the very bug class that has already cost this
-    # project two fix rounds, and cmux's tree JSON carries no path at all.
-    if cut -f1 < "$tmux_file" | grep -Fxq -- "$slug"; then
-      live="$live/tmux"
-    fi
-    if cut -f2 < "$cmux_file" | grep -Fxq -- "$slug"; then
-      live="$live/cmux"
+    # Matched on the full `<repo>/<slug>` label, so a task with the same slug
+    # in another repo does not mark this one live.
+    if cut -f2 < "$rex_file" | grep -Fxq -- "$(ct_session_label "$repo" "$slug")"; then
+      live="$live/rex"
     fi
 
     printf '%s\t%s\t%s\t%s\n' "$slug" "$repo" "$branch" "$live"

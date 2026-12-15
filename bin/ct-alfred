@@ -11,7 +11,8 @@
 # suite puts stub binaries at the front of PATH, and prepending here would
 # silently defeat them and run the tests against the live system.
 PATH="$PATH:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin"
-PATH="$PATH:/Applications/cmux.app/Contents/Resources/bin"
+# Where the Rex app installs its `rex` command line tool.
+PATH="$PATH:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
 export PATH
 
 # bash is the exception to the append rule: /bin/bash is 3.2 and would always
@@ -149,7 +150,7 @@ ct_alfred_new_list() {
 
   slug="$(ct_slugify "$name_part")"
   if [[ -z "$slug" ]]; then
-    ct_alfred_error "Type a task name" "It becomes the branch, worktree, and tmux session"
+    ct_alfred_error "Type a task name" "It becomes the branch, worktree, and Rex session"
     return 0
   fi
 
